@@ -58,9 +58,8 @@ def parse_args() -> argparse.Namespace:
     )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
-        "--no-take-off-mode",
-        action="store_true",
-        help="Skip depart category and only run processing + landing.",
+        "--categories", nargs="+", choices=("processing", "landing", "depart"),
+        help="Categories in priority order, e.g. --categories depart or --categories landing processing depart",
     )
     mode_group.add_argument(
         "--take-off-mode",
@@ -118,6 +117,11 @@ def restart_adb_server(adb_path: str) -> None:
 
 
 def apply_runtime_overrides(cfg: BotConfig, args: argparse.Namespace) -> None:
+    if args.categories:
+        if len(set(args.categories)) != len(args.categories):
+            raise ValueError("--categories must not contain duplicates")
+        cfg.phase2.category_order = tuple(args.categories)
+        cfg.take_off_at_last_mode = False
     if args.run_time is not None:
         cfg.run_time_limit_sec = args.run_time
         print(f"[INFO] Runtime override applied: run_time_limit_sec={cfg.run_time_limit_sec}s")
@@ -137,17 +141,12 @@ def apply_runtime_overrides(cfg: BotConfig, args: argparse.Namespace) -> None:
         else:
             print("[WARN] --airport-image provided but no pick_airport_image step found in startup_flow.")
 
-    if args.no_take_off_mode:
-        cfg.phase2.no_take_off_mode = True
+    if args.take_off_mode:
+        cfg.phase2.category_order = ("processing", "landing", "depart")
         cfg.take_off_at_last_mode = False
-        print("[INFO] Runtime override applied: phase2.no_take_off_mode=true")
-    elif args.take_off_mode:
-        cfg.phase2.no_take_off_mode = False
-        cfg.take_off_at_last_mode = False
-        print("[INFO] Runtime override applied: phase2.no_take_off_mode=false")
+        print("[INFO] Runtime override applied: categories=processing,landing,depart")
     elif args.take_off_at_last_mode:
         cfg.take_off_at_last_mode = True
-        cfg.phase2.no_take_off_mode = False
         print("[INFO] Runtime override applied: take_off_at_last_mode=true")
 
 

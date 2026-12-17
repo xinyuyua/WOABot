@@ -52,6 +52,7 @@ class GameBot:
         self.airport_scroll_count = 0
 
         self.phase2_grey_enabled = False
+        self.blueprint_toggle_pending = False
         self.phase2_filter_enabled = False
         self.phase2_started = False
         self.phase2_missing_template_warned: set[str] = set()
@@ -77,6 +78,8 @@ class GameBot:
         self.last_action_monotonic: float = 0.0
         self.current_category_tab: str | None = None
         self.current_category_tab_xy: tuple[int, int] | None = None
+        self.tab_frame_shape: tuple[int, ...] | None = None
+        self.category_tabs_reset = False
 
         self._next_sleep_override_sec: float | None = None
         self.no_take_off_idle_since_monotonic: float | None = None
@@ -466,6 +469,12 @@ class GameBot:
         return True
 
     def _try_start_phase2_from_grey_mode(self, frame: np.ndarray) -> bool:
+        if self._is_blueprint_view(frame):
+            self.phase2_grey_enabled = True
+            self.startup_index = len(self.config.startup_flow)
+            self.airport_scroll_count = 0
+            print("[INFO] Blueprint view already active; continuing phase 2.")
+            return True
         grey_template_name = self.config.phase2.grey_mode_template
         if not grey_template_name:
             return False
@@ -480,11 +489,22 @@ class GameBot:
             return False
 
         self._tap_match_center(frame, match, debug_label="start_recover_grey_mode")
-        self.phase2_grey_enabled = True
+        self.blueprint_toggle_pending = True
         self.startup_index = len(self.config.startup_flow)
         self.airport_scroll_count = 0
         self._log_debug(f"[STARTUP] recovered directly to phase2 using {grey_template_name}")
         return True
+
+    def _is_blueprint_view(self, frame: np.ndarray) -> bool:
+        # Sample only the layers control, excluding the camera/options half.
+        # Blueprint: dark slate background with light layers. Color: inverted.
+        crop, _, _ = self._crop_by_rect_pct(
+            frame, RectPctConfig(x=0.714375, y=0.026667, w=0.023125, h=0.038889)
+        )
+        pixels = crop.astype(np.int16)
+        slate = np.max(np.abs(pixels - [101, 85, 70]), axis=2) <= 18
+        light = (np.min(pixels, axis=2) >= 175) & (np.ptp(pixels, axis=2) <= 45)
+        return float(np.mean(slate)) >= 0.50 and float(np.mean(light)) >= 0.06
 
     def _try_reclick_airport_for_play_recovery(self, frame: np.ndarray) -> None:
         airport_step = None
@@ -703,6 +723,9 @@ class GameBot:
             self._warn_missing_template_once(template_name)
             return False
 
+        if self._is_tab_template_name(template_name):
+            return self._click_category_tab(frame, template_name, tag, dry_run, allow_cache)
+
         if allow_cache and not dry_run and self._is_static_cached_template(template_name):
             cached = self.button_tap_cache_px.get(template_name)
             if cached is not None:
@@ -787,7 +810,9 @@ class GameBot:
                 debug_label=f"template_{tag}",
             )
             if self._is_static_cached_template(template_name):
-                self.button_tap_cache_px[template_name] = (tx, ty)
+                self.button_tap_cache_px[template_name] = self._resolve_match_center(
+                    frame, match, action_cfg.tap_offset_x, action_cfg.tap_offset_y
+                )
                 self._log_debug(
                     f"[CACHE] button_set template={template_name} tap=({tx},{ty}) "
                     f"conf={match.confidence:.3f}"
@@ -801,6 +826,27 @@ class GameBot:
             self.config.phase2.landing.tab_template,
             self.config.phase2.depart.tab_template,
         }
+
+    def _click_category_tab(self, frame, template_name, tag, dry_run=False, allow_cache=True):
+        # Each tab has its own lane; similar lower filter icons cannot compete.
+        lanes = {
+            self.config.phase2.landing.tab_template: 0.125,
+            self.config.phase2.processing.tab_template: 0.205,
+            self.config.phase2.depart.tab_template: 0.285,
+        }
+        center_y = lanes[template_name]
+        rect = RectPctConfig(x=0.94, y=center_y - 0.04, w=0.045, h=0.08)
+        cached = self.button_tap_cache_px.get(template_name) if allow_cache else None
+        if cached is None:
+            match = self._match_template_in_rect_pct(frame, template_name, rect)
+            if match is None:
+                self._log_debug(f"[TAB] match_miss template={template_name} region={rect}")
+                return False
+            cached = self._resolve_match_center(frame, match)
+            if not dry_run:
+                self.button_tap_cache_px[template_name] = cached
+        self._tap_abs(frame, *cached, do_tap=not dry_run, debug_label=f"tab_{tag}")
+        return True
 
     def _is_point_in_card_list_region(self, frame: np.ndarray, x: int, y: int) -> bool:
         rect = self.config.phase2.card_list_region_pct
@@ -883,6 +929,8 @@ class GameBot:
         if rect is None:
             return match_template(frame, tmpl)
         crop, ox, oy = self._crop_by_rect_pct(frame, rect)
+        if crop.shape[0] < tmpl.image.shape[0] or crop.shape[1] < tmpl.image.shape[1]:
+            return None
         match = match_template(crop, tmpl)
         if match is None:
             return None
@@ -1118,6 +1166,89 @@ class GameBot:
         )
         self._log_debug(f"[PHASE2] processing add_anchor tap=({tx},{ty})")
         return True
+
+    def _assign_processing_crew(self) -> tuple[bool, int, str]:
+        clicks = 0
+        disabled_frames = 0
+        uncertain_frames = 0
+        anchor = None
+        # The + control is at the right edge of the crew popup, away from minus.
+        region = RectPctConfig(x=0.48, y=0.48, w=0.05, h=0.24)
+        while not self.shutdown_requested:
+            frame = self._capture_frame()
+            enabled = self._match_template_in_rect_pct(
+                frame, self.config.phase2.processing_add_enabled_template, region
+            )
+            disabled = self._match_template_in_rect_pct(
+                frame, self.config.phase2.processing_add_disabled_template, region
+            )
+            if anchor is not None:
+                def near(match):
+                    if match is None:
+                        return None
+                    x, y = self._resolve_match_center(frame, match)
+                    return match if abs(x - anchor[0]) <= 6 and abs(y - anchor[1]) <= 6 else None
+                enabled, disabled = near(enabled), near(disabled)
+
+            # Correlation ignores much of the brightness difference between
+            # enabled/disabled controls. Verify their actual interior color.
+            state = self._crew_add_visual_state(frame, enabled, disabled)
+            is_disabled = state == "disabled"
+            is_enabled = state == "enabled"
+            if is_disabled:
+                if anchor is None:
+                    anchor = self._resolve_match_center(frame, disabled)
+                disabled_frames += 1
+                uncertain_frames = 0
+                if disabled_frames >= 2:
+                    return True, clicks, "disabled_confirmed"
+            elif is_enabled:
+                disabled_frames = 0
+                uncertain_frames = 0
+                if self._has_template_named(frame, self.config.phase2.processing_not_enough_message_template):
+                    return False, clicks, "not_enough_crew"
+                if clicks >= self.config.phase2.processing_max_add_clicks:
+                    return False, clicks, "safety_limit"
+                if self.config.test_mode:
+                    self._log_debug("[PHASE2-TEST] would add crew; assignment not verified")
+                    return False, clicks, "test_mode"
+                if anchor is None:
+                    anchor = self._resolve_match_center(frame, enabled)
+                self._tap_match_center(frame, enabled, debug_label="processing_add_crew")
+                clicks += 1
+            else:
+                disabled_frames = 0
+                uncertain_frames += 1
+                if uncertain_frames >= 3:
+                    return False, clicks, "button_state_uncertain"
+            self._sleep_exact(0.1)
+        return False, clicks, "shutdown"
+
+    def _crew_add_visual_state(self, frame, enabled, disabled):
+        def fill_color(image):
+            h, w = image.shape[:2]
+            yy, xx = np.ogrid[:h, :w]
+            mask = (xx - w // 2) ** 2 + (yy - h // 2) ** 2 <= (min(h, w) * 0.32) ** 2
+            return np.median(image[mask], axis=0)
+
+        names = {
+            "enabled": self.config.phase2.processing_add_enabled_template,
+            "disabled": self.config.phase2.processing_add_disabled_template,
+        }
+        colors = {state: fill_color(self.templates[name].image) for state, name in names.items()
+                  if name in self.templates}
+        if len(colors) != 2:
+            return "uncertain"
+        accepted = []
+        for state, match in (("enabled", enabled), ("disabled", disabled)):
+            if match is None:
+                continue
+            color = fill_color(frame[match.y:match.y + match.h, match.x:match.x + match.w])
+            own = float(np.max(np.abs(color - colors[state])))
+            other = float(np.max(np.abs(color - colors["disabled" if state == "enabled" else "enabled"])))
+            if own <= 25 and other - own >= 20:
+                accepted.append(state)
+        return accepted[0] if len(accepted) == 1 else "uncertain"
 
     def _is_shared_action_anchor_template(self, template_name: str) -> bool:
         anchors = {
@@ -1825,58 +1956,16 @@ class GameBot:
         # Case 2: assign crew disabled -> click add first -> if not enough before toggle, skip -> then toggle -> start handling.
         toggled = False
 
-        add_clicks = 0
-        add_loop_reason = "unknown"
-        for _ in range(self.config.phase2.processing_max_add_clicks):
-            frame = self._capture_frame()
-            if self._has_template_named(
-                frame,
-                self.config.phase2.processing_not_enough_message_template,
-            ):
-                add_loop_reason = "not_enough_before_toggle"
-                break
-            add_match = self._find_processing_add_match(frame)
-            if self.processing_add_button_anchor_px is None and add_match is not None:
-                self._set_processing_add_anchor_from_match(frame, add_match)
-            elif self._check_processing_add_anchor_drift(frame, add_match):
-                return False
-            if not self._click_processing_add_anchor(frame):
-                if add_match is None:
-                    add_loop_reason = "add_button_not_found_and_no_anchor"
-                else:
-                    add_loop_reason = "add_anchor_not_set"
-                break
-            add_clicks += 1
-            add_loop_reason = "clicked_max_or_not_enough"
-        if add_clicks > 0:
-            self._sleep_exact(0.1)
-            check_frame = self._capture_frame()
-            if self._has_template_named(
-                check_frame,
-                self.config.phase2.processing_not_enough_message_template,
-            ):
-                add_loop_reason = "not_enough_after_add"
-
-        if add_loop_reason == "not_enough_after_add":
+        complete, add_clicks, add_loop_reason = self._assign_processing_crew()
+        if not complete:
             self._record_plane_action(
                 plane_name,
                 "processing",
-                f"skip_not_enough_after_add add_clicks={add_clicks} toggled={toggled}",
+                f"skip_crew_assignment add_clicks={add_clicks} reason={add_loop_reason}",
                 plane_model,
             )
-            return False
-
-        frame = self._capture_frame()
-        if self._has_template_named(
-            frame,
-            self.config.phase2.processing_not_enough_message_template,
-        ):
-            self._record_plane_action(
-                plane_name,
-                "processing",
-                f"skip_not_enough_before_toggle add_clicks={add_clicks} toggled={toggled}",
-                plane_model,
-            )
+            if add_loop_reason in {"safety_limit", "button_state_uncertain"}:
+                self._log_warn(f"crew_assignment_incomplete reason={add_loop_reason}")
             return False
 
         frame = self._capture_frame()
@@ -1896,6 +1985,7 @@ class GameBot:
         )
 
         if started:
+            self._sleep_exact(2.0)
             self._record_plane_action(
                 plane_name,
                 "processing",
@@ -2041,6 +2131,60 @@ class GameBot:
         if not target_tab_template:
             return False, frame
 
+        if self.tab_frame_shape != frame.shape:
+            for category in (self.config.phase2.processing, self.config.phase2.landing, self.config.phase2.depart):
+                self.button_tap_cache_px.pop(category.tab_template, None)
+            self.current_category_tab = None
+            self.current_category_tab_xy = None
+            self.tab_frame_shape = frame.shape
+        # Reconcile all filters from the screen before trusting remembered state.
+        lanes = {
+            self.config.phase2.landing.tab_template: 0.125,
+            self.config.phase2.processing.tab_template: 0.205,
+            self.config.phase2.depart.tab_template: 0.285,
+        }
+        for name, y in lanes.items():
+            state = self._category_tab_color_state(frame, y)
+            if state is None:
+                self._log_warn(f"tab_switch_unknown template={name}", frame=frame)
+                return False, frame
+            if name != target_tab_template and state[0]:
+                cleared = False
+                for attempt in range(3):
+                    if self.shutdown_requested:
+                        return False, frame
+                    # Re-read before retrying: a late toggle must not be undone.
+                    frame = self._capture_frame()
+                    state = self._category_tab_color_state(frame, y)
+                    if state is not None and not state[0]:
+                        cleared = True
+                        break
+                    if state is not None:
+                        self._tap_abs(frame, *state[1], debug_label=f"deselect_{name}_{attempt}")
+                    for _ in range(10):
+                        if self.shutdown_requested:
+                            return False, frame
+                        self._sleep_exact(0.2)
+                        frame = self._capture_frame()
+                        state = self._category_tab_color_state(frame, y)
+                        if state is not None and not state[0]:
+                            cleared = True
+                            break
+                    if cleared:
+                        break
+                if not cleared:
+                    self.current_category_tab = None
+                    self.current_category_tab_xy = None
+                    self._log_warn(f"tab_deselect_unconfirmed template={name}; skipping category, will retry", frame=frame)
+                    return False, frame
+        self.current_category_tab = None
+        self.current_category_tab_xy = None
+        target_state = self._category_tab_color_state(frame, lanes[target_tab_template])
+        if target_state is not None and target_state[0]:
+            self.current_category_tab = target_tab_template
+            self.current_category_tab_xy = target_state[1]
+            return True, frame
+
         # Check if we need to deselect the previous tab
         if (
             self.current_category_tab is not None
@@ -2056,7 +2200,7 @@ class GameBot:
                 self._log_debug(
                     f"[TAB-SWITCH] Deselect click by coordinates tap=({tx},{ty}) for {self.current_category_tab}"
                 )
-                self.adb.tap(tx, ty)
+                self._tap_abs(frame, tx, ty, debug_label=f"deselect_{self.current_category_tab}")
                 self._save_action_debug(
                     frame,
                     f"deselect_{self.current_category_tab}",
@@ -2083,11 +2227,16 @@ class GameBot:
             f"{category_name}_tab",
         )
         if tab_clicked:
-            self.current_category_tab = target_tab_template
-            self.current_category_tab_xy = self.button_tap_cache_px.get(target_tab_template)
-            self._sleep_exact(0.2)
-            frame = self._capture_frame()
-            return True, frame
+            for _ in range(10):
+                self._sleep_exact(0.2)
+                frame = self._capture_frame()
+                states = {name: self._category_tab_color_state(frame, y) for name, y in lanes.items()}
+                if all(state is not None and state[0] == (name == target_tab_template)
+                       for name, state in states.items()):
+                    self.current_category_tab = target_tab_template
+                    self.current_category_tab_xy = states[target_tab_template][1]
+                    return True, frame
+            self._log_warn(f"tab_select_unconfirmed template={target_tab_template}", frame=frame)
 
         return False, frame
 
@@ -2096,15 +2245,12 @@ class GameBot:
         frame: np.ndarray,
         category_name: str,
         category_cfg: Phase2CategoryConfig,
-        allow_tab_click_miss: bool = False,
     ) -> bool:
         tab_clicked, frame = self._switch_category_tab(frame, category_cfg.tab_template, category_name)
-        if not tab_clicked and not allow_tab_click_miss:
+        if self.shutdown_requested:
             return False
-        elif not tab_clicked:
-            self._log_debug(
-                f"[PHASE2] tab click miss tolerated for category={category_name}; continue with card scan"
-            )
+        if not tab_clicked:
+            return False
 
         attempts = self._estimate_cards_per_category(self._capture_frame(), category_name)
         attempts = max(1, attempts)
@@ -2189,15 +2335,23 @@ class GameBot:
         action_taken = False
 
         if not self.phase2_grey_enabled:
-            if self.config.phase2.grey_mode_template in self.templates:
+            if self._is_blueprint_view(frame):
+                self.phase2_grey_enabled = True
+                self.blueprint_toggle_pending = False
+                print("[INFO] Blueprint view confirmed.")
+            elif self.blueprint_toggle_pending:
+                self._log_debug("[PHASE2] Waiting for blueprint view confirmation")
+                return True
+            elif self.config.phase2.grey_mode_template in self.templates:
                 if self._click_template_named(frame, self.config.phase2.grey_mode_template, "grey_mode"):
-                    self.phase2_grey_enabled = True
+                    self.blueprint_toggle_pending = True
                     action_taken = True
                     self._sleep(self.config.phase2.inter_click_delay_sec)
-                    frame = self._capture_frame()
+                    return True
+                return True
             else:
                 self._warn_missing_template_once(self.config.phase2.grey_mode_template)
-                self.phase2_grey_enabled = True
+                return True
 
         if not self.phase2_filter_enabled:
             if (
@@ -2223,7 +2377,70 @@ class GameBot:
                 self._warn_missing_template_once(self.config.phase2.actionable_filter_template)
                 self.phase2_filter_enabled = True
 
+        if not self.category_tabs_reset:
+            self._reset_category_tabs(self._capture_frame())
+            return True
         return action_taken
+
+    def _category_tab_color_state(self, frame, center_y):
+        rect = RectPctConfig(x=0.94, y=center_y - 0.04, w=0.045, h=0.08)
+        crop, ox, oy = self._crop_by_rect_pct(frame, rect)
+        scale = frame.shape[0] * frame.shape[1] / (1600 * 900)
+        candidates = []
+        for selected, color in ((True, [101, 85, 70]), (False, [203, 191, 179])):
+            mask = (np.max(np.abs(crop.astype(np.int16) - color), axis=2) <= 8).astype(np.uint8)
+            count, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+            for index in range(1, count):
+                x, y, w, h, area = stats[index]
+                if area < 500 * scale or not 0.75 <= w / max(1, h) <= 1.3:
+                    continue
+                candidates.append((int(area), selected, (ox + int(x + w // 2), oy + int(y + h // 2))))
+        if not candidates:
+            return None
+        _, selected, point = max(candidates, key=lambda item: item[0])
+        return selected, point
+
+    def _reset_category_tabs(self, frame):
+        tabs = (
+            (self.config.phase2.landing.tab_template, 0.125),
+            (self.config.phase2.processing.tab_template, 0.205),
+            (self.config.phase2.depart.tab_template, 0.285),
+        )
+        for name, y in tabs:
+            state = self._category_tab_color_state(frame, y)
+            if state is None:
+                self._log_warn(f"tab_reset_unknown template={name}", frame=frame)
+                self._request_shutdown("tab_reset_unconfirmed")
+                return
+            selected, point = state
+            if selected:
+                self._tap_abs(frame, *point, debug_label=f"reset_{name}")
+                # Poll before deciding whether the click failed; never blindly toggle again.
+                for _ in range(4):
+                    self._sleep_exact(0.2)
+                    frame = self._capture_frame()
+                    state = self._category_tab_color_state(frame, y)
+                    if state is not None and not state[0]:
+                        break
+                else:
+                    self._log_warn(f"tab_reset_failed template={name}", frame=frame)
+                    self._request_shutdown("tab_reset_unconfirmed")
+                    return
+                point = state[1]
+                print(f"[INFO] Unchecked category tab: {name}")
+            self.button_tap_cache_px[name] = point
+        self.current_category_tab = None
+        self.current_category_tab_xy = None
+        self.tab_frame_shape = frame.shape
+        self.category_tabs_reset = True
+        print("[INFO] Category tabs reset: landing, processing, depart unchecked.")
+
+    def _active_category_order(self) -> tuple[str, ...]:
+        if self.config.take_off_at_last_mode:
+            if self.take_off_at_last_depart_started_monotonic is None:
+                return ("landing", "processing")
+            return ("depart",)
+        return self.config.phase2.category_order
 
     def _run_phase2_cycle(self, frame: np.ndarray) -> bool:
         if not self.config.phase2.enabled:
@@ -2234,22 +2451,10 @@ class GameBot:
             self.phase2_plane_action_last_cycle = False
             return True
 
-        categories: list[tuple[str, Phase2CategoryConfig]]
-        if self.config.take_off_at_last_mode and not self.config.test_mode:
-            if self.take_off_at_last_depart_started_monotonic is None:
-                categories = [
-                    ("processing", self.config.phase2.processing),
-                    ("landing", self.config.phase2.landing),
-                ]
-            else:
-                categories = [("depart", self.config.phase2.depart)]
-        else:
-            categories = [
-                ("processing", self.config.phase2.processing),
-                ("landing", self.config.phase2.landing),
-            ]
-            if not self.config.phase2.no_take_off_mode:
-                categories.append(("depart", self.config.phase2.depart))
+        categories = [
+            (name, getattr(self.config.phase2, name))
+            for name in self._active_category_order()
+        ]
 
         if self.config.test_mode:
             self.phase2_plane_action_last_cycle = False
@@ -2292,12 +2497,7 @@ class GameBot:
         for index, (name, cfg) in enumerate(categories):
             any_action = self._clear_incorrect_enabled_buttons() or any_action
             frame = self._capture_frame()
-            allow_tab_click_miss = (
-                self.config.take_off_at_last_mode
-                and self.take_off_at_last_depart_started_monotonic is not None
-                and name == "depart"
-            )
-            if self._handle_category(frame, name, cfg, allow_tab_click_miss=allow_tab_click_miss):
+            if self._handle_category(frame, name, cfg):
                 self.phase2_plane_action_last_cycle = True
                 return True
             if self.shutdown_requested:
@@ -2518,52 +2718,15 @@ class GameBot:
                         f"{self.config.take_off_at_last_depart_duration_sec:.0f}s). Requesting shutdown."
                     )
                     self._request_shutdown("take_off_at_last_completed")
-        elif not self.config.test_mode and self.config.phase2.no_take_off_mode:
-            if self.phase2_plane_action_last_cycle:
-                if self.no_take_off_idle_since_monotonic is not None:
-                    self._log_debug(
-                        "[PHASE2] no-take-off idle timer reset because a "
-                        "processing/landing action happened this cycle"
-                    )
-                self.no_take_off_idle_since_monotonic = None
-            else:
-                now = time.monotonic()
-                if self.no_take_off_idle_since_monotonic is None:
-                    self.no_take_off_idle_since_monotonic = now
-                    self._log_debug(
-                        "[PHASE2] no-take-off idle timer started "
-                        f"threshold={self.config.no_take_off_idle_timeout_sec:.1f}s"
-                    )
-                else:
-                    elapsed = now - self.no_take_off_idle_since_monotonic
-                    self._log_debug(
-                        "[PHASE2] no-take-off idle timer running "
-                        f"elapsed={elapsed:.1f}s "
-                        f"threshold={self.config.no_take_off_idle_timeout_sec:.1f}s"
-                    )
-                    if elapsed >= self.config.no_take_off_idle_timeout_sec:
-                        print(
-                            "[INFO] No processing/landing plane action for "
-                            f"{self.config.no_take_off_idle_timeout_sec:.0f}s in no-take-off mode. "
-                            "Requesting shutdown."
-                        )
-                        self._request_shutdown("no_take_off_idle_timeout")
         else:
             self.no_take_off_idle_since_monotonic = None
             self.take_off_at_last_depart_started_monotonic = None
 
-        if (
-            self.config.take_off_at_last_mode
-            and self.take_off_at_last_depart_started_monotonic is not None
-            and action_performed
-        ):
-            self._next_sleep_override_sec = random.uniform(0.1, 0.3)
-        else:
-            self._next_sleep_override_sec = (
-                self.config.phase2.action_cycle_delay_sec
-                if action_performed
-                else self.config.phase2.idle_cycle_delay_sec
-            )
+        self._next_sleep_override_sec = (
+            self.config.phase2.action_cycle_delay_sec
+            if action_performed
+            else self.config.phase2.idle_cycle_delay_sec
+        )
         return action_performed
 
     def run(self) -> None:
@@ -2588,7 +2751,11 @@ class GameBot:
                         self._request_shutdown(f"run_time_limit_reached ({elapsed_run:.1f}s >= {self.config.run_time_limit_sec:.1f}s)")
                         break
 
-                if self.config.failure_timeout_sec is not None:
+                # Idle time is expected while the timed category plan is running.
+                if self.config.failure_timeout_sec is not None and not (
+                    self.config.take_off_at_last_mode and self.phase2_started
+                    and not self.config.test_mode
+                ):
                     elapsed_inactive = time.monotonic() - self.last_action_monotonic
                     if elapsed_inactive >= self.config.failure_timeout_sec:
                         self._request_shutdown(f"failure_timeout ({elapsed_inactive:.1f}s >= {self.config.failure_timeout_sec:.1f}s)")

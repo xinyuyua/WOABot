@@ -65,12 +65,12 @@ Main sections:
 - `phase2`: runtime loop behavior
 
 Important flags:
+- `phase2.processing_max_add_clicks`: safety limit per crew assignment (default `100`). The bot stops earlier when the disabled add button confirms completion, or skips if crew is insufficient or detection is uncertain. This is not a target number of clicks.
 - `debug_logging`: verbose debug logs (`true`/`false`)
 - `save_debug_screenshots`: save action screenshots (`true`/`false`)
 - `test_mode`: defaults to `true` (test mode). Set to `false` for production/real actions.
 - `phase2.parse_plane_info`: toggle OCR for plane ID/model (`true`/`false`).
-- `phase2.no_take_off_mode`: if `true`, skip departure and only run `processing -> landing`.
-- `no_take_off_idle_timeout_sec`: top-level timeout in seconds; when `phase2.no_take_off_mode` is `true`, bot exits if no processing/landing action occurs within this window.
+- `phase2.category_order`: categories to run, in priority order; override with `--categories`.
 - `take_off_at_last_mode`: top-level mode. Run `processing+landing` first; after idle timeout, switch to depart-only for a fixed duration, then exit.
 - `take_off_at_last_idle_timeout_sec`: idle timeout (seconds) before switching to depart-only phase in `take_off_at_last_mode` (default `180`).
 - `take_off_at_last_depart_duration_sec`: duration (seconds) of depart-only phase in `take_off_at_last_mode` (default `90`).
@@ -91,6 +91,47 @@ Optional explicit list:
 - `phase2.incorrect_enabled_max_passes`
 
 ## 4) Run
+
+`--take-off-at-last-mode` is a timed category plan using the same tab switching,
+plane handling, and pacing as `--categories`:
+first `landing processing`, then `depart`. The first stage switches after
+`take_off_at_last_idle_timeout_sec` without a plane action; successful actions
+reset that idle timer. Departures run for `take_off_at_last_depart_duration_sec`,
+then the bot exits and closes the game. The general inactivity timeout is
+disabled during this production plan so it cannot interrupt the planned wait;
+the overall runtime limit still applies. Test mode previews landing/processing
+without advancing the timers or performing plane actions.
+
+From the project directory, `python3 run_bot.py` automatically reads `config.yaml`.
+The configured airport and `run_time_limit_sec` supply the default airport and
+runtime limit. Change the airport in the
+`startup_flow` step with `type: pick_airport_image`. Set the runtime limit to
+`null` for no runtime cap. Other shutdown conditions can still end a run earlier.
+
+CLI options override these defaults for one run, for example:
+
+```bash
+python3 run_bot.py --airport-image airport_prg.png --run-time 1h --take-off-mode
+```
+
+Choose categories in priority order (after an action, restart from the first):
+
+```bash
+python3 run_bot.py --categories depart
+python3 run_bot.py --categories landing processing depart
+```
+
+Alternatively set `phase2.category_order: [landing, processing, depart]` in YAML.
+The default is `[processing, landing, depart]`. `--categories` overrides configured
+take-off modes and cannot be combined with mode flags. The timed take-off-at-last
+mode retains its processing/landing then depart schedule.
+
+Tab discovery searches separate upper-right lanes for landing, processing, and
+depart. Successful centers are cached for the session, with jitter applied only
+to taps. Revisiting the active category keeps it selected. Resolution changes
+clear the tab cache. Templates still need to match the emulator's UI scale;
+the lane positions assume the demonstrated layout. Avoid manually changing
+category filters during a run because selected state is tracked in memory.
 
 ```bash
 source .venv/bin/activate
@@ -119,8 +160,8 @@ Runtime overrides (no file edits needed):
 # override airport image target at startup
 python3 run_bot.py --config config.yaml --airport-image airport_inn.png
 
-# no-take-off mode (processing + landing only)
-python3 run_bot.py --config config.yaml --no-take-off-mode
+# processing + landing only
+python3 run_bot.py --categories processing landing
 
 # force normal mode with depart enabled
 python3 run_bot.py --config config.yaml --take-off-mode
@@ -170,7 +211,7 @@ Depart:
 
 Loop order and delay:
 - Always try in order: `processing -> landing -> depart`
-- If `phase2.no_take_off_mode: true`, order becomes `processing -> landing` only.
+- Use `--categories processing landing` to omit departures. The old no-take-off mode and its idle timeout have been removed.
 - If `take_off_at_last_mode: true`, order is:
   - stage 1: `processing -> landing` until no action for `take_off_at_last_idle_timeout_sec`
   - stage 2: `depart` only for `take_off_at_last_depart_duration_sec`, then bot exits

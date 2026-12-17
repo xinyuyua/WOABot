@@ -80,7 +80,6 @@ class Phase2CategoryConfig:
 class Phase2Config:
     enabled: bool
     parse_plane_info: bool
-    no_take_off_mode: bool
     stop_on_unhandled_processing_state: bool
     post_start_delay_sec: float
     inter_click_delay_sec: float
@@ -127,6 +126,7 @@ class Phase2Config:
     plane_model_region_pct: RectPctConfig | None
     crew_available_region_pct: RectPctConfig | None
     crew_required_region_pct: RectPctConfig | None
+    category_order: tuple[str, ...] = ("processing", "landing", "depart")
 
 
 @dataclass
@@ -136,7 +136,6 @@ class BotConfig:
     game_package: str
     loop_interval_sec: float
     jitter_sec: float
-    no_take_off_idle_timeout_sec: float
     take_off_at_last_mode: bool
     take_off_at_last_idle_timeout_sec: float
     take_off_at_last_depart_duration_sec: float
@@ -241,7 +240,6 @@ def _build_default_phase2() -> dict[str, Any]:
     return {
         "enabled": True,
         "parse_plane_info": True,
-        "no_take_off_mode": False,
         "stop_on_unhandled_processing_state": False,
         "post_start_delay_sec": 2.0,
         "inter_click_delay_sec": 0.3,
@@ -278,7 +276,7 @@ def _build_default_phase2() -> dict[str, Any]:
         "processing_add_disabled_template": "processing_add_disabled_button",
         "processing_toggle_button_template": "processing_ramp_agent_toggle_button",
         "processing_start_handling_template": "processing_start_handling_button",
-        "processing_max_add_clicks": 15,
+        "processing_max_add_clicks": 100,
         "incorrect_enabled_templates": [],
         "incorrect_enabled_max_passes": 2,
         "landing_clear_to_land_template": "landing_clear_to_land_button",
@@ -294,6 +292,11 @@ def _build_default_phase2() -> dict[str, Any]:
 
 
 def _load_phase2(raw: dict[str, Any]) -> Phase2Config:
+    order = raw.get("category_order", ["processing", "landing", "depart"])
+    if (not isinstance(order, (list, tuple)) or not order
+            or any(name not in ("processing", "landing", "depart") for name in order)
+            or len(set(order)) != len(order)):
+        raise ValueError("phase2.category_order must contain unique processing/landing/depart names")
     merged = _build_default_phase2()
     merged.update(raw)
 
@@ -302,9 +305,9 @@ def _load_phase2(raw: dict[str, Any]) -> Phase2Config:
     depart_raw = dict(merged["depart"])
 
     phase2 = Phase2Config(
+        category_order=tuple(order),
         enabled=bool(merged.get("enabled", True)),
         parse_plane_info=bool(merged.get("parse_plane_info", True)),
-        no_take_off_mode=bool(merged.get("no_take_off_mode", False)),
         stop_on_unhandled_processing_state=bool(
             merged.get("stop_on_unhandled_processing_state", False)
         ),
@@ -396,7 +399,7 @@ def _load_phase2(raw: dict[str, Any]) -> Phase2Config:
         processing_start_handling_template=str(
             merged.get("processing_start_handling_template", "processing_start_handling_button")
         ),
-        processing_max_add_clicks=int(merged.get("processing_max_add_clicks", 12)),
+        processing_max_add_clicks=int(merged.get("processing_max_add_clicks", 100)),
         incorrect_enabled_templates=[str(x) for x in merged.get("incorrect_enabled_templates", [])],
         incorrect_enabled_max_passes=int(merged.get("incorrect_enabled_max_passes", 2)),
         landing_clear_to_land_template=str(
@@ -581,9 +584,6 @@ def load_config(path: str) -> BotConfig:
         startup_flow.append(flow_step)
 
     phase2 = _load_phase2(dict(cfg.get("phase2", {})))
-    no_take_off_idle_timeout_sec = float(cfg.get("no_take_off_idle_timeout_sec", 120.0))
-    if no_take_off_idle_timeout_sec <= 0:
-        raise ValueError("no_take_off_idle_timeout_sec must be > 0")
     take_off_at_last_idle_timeout_sec = float(cfg.get("take_off_at_last_idle_timeout_sec", 480.0))
     if take_off_at_last_idle_timeout_sec <= 0:
         raise ValueError("take_off_at_last_idle_timeout_sec must be > 0")
@@ -608,7 +608,6 @@ def load_config(path: str) -> BotConfig:
         game_package=str(cfg.get("game_package", "")),
         loop_interval_sec=float(cfg["loop_interval_sec"]),
         jitter_sec=float(cfg["jitter_sec"]),
-        no_take_off_idle_timeout_sec=no_take_off_idle_timeout_sec,
         take_off_at_last_mode=bool(cfg.get("take_off_at_last_mode", False)),
         take_off_at_last_idle_timeout_sec=take_off_at_last_idle_timeout_sec,
         take_off_at_last_depart_duration_sec=take_off_at_last_depart_duration_sec,

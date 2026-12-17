@@ -2,8 +2,8 @@ adb_path: adb
 serial: ""
 game_package: "com.haugland.woa"
 loop_interval_sec: 1.0
+run_time_limit_sec: 10800  # 3 hours; null disables the runtime limit. CLI: --run-time
 jitter_sec: 0.2
-no_take_off_idle_timeout_sec: 120
 failure_timeout_sec: 300
 take_off_at_last_mode: false
 take_off_at_last_idle_timeout_sec: 360
@@ -50,19 +50,19 @@ templates:
 
   - name: processing_tab_button
     path: templates/processing_tab_button.png
-    threshold: 0.85
+    threshold: 0.75
     action:
       type: tap_center
 
   - name: landing_tab_button
     path: templates/landing_tab_button.png
-    threshold: 0.85
+    threshold: 0.80
     action:
       type: tap_center
 
   - name: depart_tab_button
     path: templates/depart_tab_button.png
-    threshold: 0.90
+    threshold: 0.80
     action:
       type: tap_center
 
@@ -190,7 +190,7 @@ startup_flow:
     template: start_button
 
   - type: pick_airport_image
-    image: airport_inn.png
+    image: airport_inn.png  # Default airport; override with --airport-image
     # image: airport_bri.png
     # image: airport_prg.png
     image_threshold: 0.70
@@ -209,7 +209,6 @@ startup_flow:
 phase2:
   enabled: true
   parse_plane_info: false
-  no_take_off_mode: false
   stop_on_unhandled_processing_state: false
   post_start_delay_sec: 2.0
   inter_click_delay_sec: 0.3
@@ -252,7 +251,7 @@ phase2:
   processing_start_maintenance_template: processing_start_maintenance_button
   processing_toggle_button_template: processing_ramp_agent_toggle_button
   processing_start_handling_template: processing_start_handling_button
-  processing_max_add_clicks: 15
+  processing_max_add_clicks: 100  # Safety cap; stop earlier when full assignment is confirmed.
   # Optional explicit list. Any template named button_enabled_incorrect_<N>
   # is also auto-detected and handled even if not listed here.
   incorrect_enabled_templates:
