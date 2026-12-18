@@ -2388,7 +2388,9 @@ class GameBot:
         scale = frame.shape[0] * frame.shape[1] / (1600 * 900)
         candidates = []
         for selected, color in ((True, [101, 85, 70]), (False, [203, 191, 179])):
-            mask = (np.max(np.abs(crop.astype(np.int16) - color), axis=2) <= 8).astype(np.uint8)
+            # A wider tolerance bridges the selected button into similarly
+            # colored airport geometry, destroying its circular component.
+            mask = (np.max(np.abs(crop.astype(np.int16) - color), axis=2) <= 3).astype(np.uint8)
             count, _, stats, _ = cv2.connectedComponentsWithStats(mask)
             for index in range(1, count):
                 x, y, w, h, area = stats[index]
